@@ -1637,6 +1637,9 @@ mark.hl { background: #ffe9a8; color: inherit; padding: 0 1px; border-radius: 2p
 
 .doc-edit-stale {
   display: flex;
+  /* Also used inside the sheet/docx editor wrappers (flex columns), where an
+     auto-sized banner would otherwise stretch to fill the pane. */
+  flex: 0 0 auto;
   align-items: center;
   gap: 12px;
   padding: 8px 14px;

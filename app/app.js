@@ -10,6 +10,8 @@
     search: null,          // MiniSearch instance (full-text), built lazily
     searchTexts: null,     // path -> full body text (for snippets)
     searchLoading: null,   // in-flight build promise (dedupes concurrent calls)
+    searchGen: 0,          // bumped on invalidation; cancels in-flight builds
+    searchTimer: null,     // debounce for the background rebuild
     tree: null,            // root tree node
     nodesByPath: new Map(),// folder path -> tree node
     expanded: new Set(),   // expanded folder paths
@@ -638,12 +640,14 @@
       for (const p of [...pendingMoveHidden]) {
         if (!state.docsByPath.has(p) && !state.nodesByPath.has(p)) pendingMoveHidden.delete(p);
       }
-      // Invalidate any prior full-text index; rebuild lazily in the background
-      // so first paint isn't blocked on the heavier /api/search payload (#29).
-      state.search = null;
-      state.searchTexts = null;
-      state.searchLoading = null;
-      if (!state.isEmbed) ensureSearchIndex().catch(() => {});
+      // Invalidate any prior full-text index and schedule a rebuild for later.
+      // Deliberately not built here: the live watcher reindexes on *every*
+      // write (Claude's included), and indexing the whole corpus costs seconds
+      // of CPU. Running it inline froze the renderer for long enough that
+      // keystrokes typed into the Claude panel sat in the event queue and then
+      // landed all at once — which also fired the queued Enter.
+      invalidateSearchIndex();
+      if (!state.isEmbed) scheduleSearchIndexBuild();
 
       if (state.isEmbed) {
         // Embed mode: no tabs, just render whatever the URL points at.
@@ -1193,7 +1197,12 @@
     attachMcDrop(row, node.path);
     tnode.appendChild(row);
 
-    if (hasContent) {
+    // Only a folder that's actually open gets its children built. Collapsed
+    // ones used to be rendered too and hidden with CSS, which meant every
+    // render materialised the whole workspace (tens of thousands of nodes with
+    // listeners) — and renderTree runs on every live reindex. Expanding always
+    // goes through renderTree, so nothing is left unrendered.
+    if (hasContent && isExpanded) {
       const children = el('div', { class: 'tchildren' });
       // Subfolders first
       for (const ch of sortedChildren(node)) {
@@ -2303,8 +2312,7 @@
         _sheetDirty = false;
         status.textContent = 'Saved ✓';
         status.className = 'editor-status ok';
-        const idx = state.docs.find(d => d.path === doc.path);
-        if (idx) { idx.size = data.size; idx.mtime = data.mtime; }
+        noteSavedDoc(doc, data);
         setTimeout(() => { if (status.textContent === 'Saved ✓') status.textContent = ''; }, 1500);
       } catch (err) {
         status.textContent = 'Error: ' + err.message;
@@ -2497,8 +2505,7 @@
         _docxDirty = false;
         status.textContent = 'Saved ✓';
         status.className = 'editor-status ok';
-        const idx = state.docs.find(d => d.path === doc.path);
-        if (idx) { idx.size = data.size; idx.mtime = data.mtime; }
+        noteSavedDoc(doc, data);
         setTimeout(() => { if (status.textContent === 'Saved ✓') status.textContent = ''; }, 1500);
       } catch (err) {
         status.textContent = 'Error: ' + err.message;
@@ -2866,12 +2873,49 @@
     processTerm: searchStem,
   };
 
+  // Drop the current full-text index and cancel any build still running. The
+  // generation counter is how cancellation works: a build only installs its
+  // result if the counter still matches the value it started with.
+  function invalidateSearchIndex() {
+    state.search = null;
+    state.searchTexts = null;
+    state.searchLoading = null;
+    state.searchGen++;
+    if (state.searchTimer) { clearTimeout(state.searchTimer); state.searchTimer = null; }
+  }
+
+  // A single Claude turn can touch a dozen files, each one its own reindex.
+  // Waiting for the writes to settle collapses that burst into one build.
+  const SEARCH_BUILD_DELAY_MS = 1500;
+  function scheduleSearchIndexBuild() {
+    if (state.searchTimer) clearTimeout(state.searchTimer);
+    state.searchTimer = setTimeout(() => {
+      state.searchTimer = null;
+      ensureSearchIndex().catch(() => {});
+    }, SEARCH_BUILD_DELAY_MS);
+  }
+
+  // Hand the event loop a turn. A macrotask, not a microtask — only a real
+  // task boundary lets the renderer deliver queued keystrokes and paint.
+  const yieldToUi = () => new Promise((r) => setTimeout(r, 0));
+  // Chunks are sized by body *bytes*, not doc count: body sizes here span
+  // zero to ~1.5MB, so a fixed doc count made some chunks 20x longer than
+  // others (one 20-doc chunk measured 570ms). The doc cap keeps chunks small
+  // for the many empty-body docs; the byte budget keeps them short for the
+  // few huge ones.
+  const SEARCH_CHUNK_BYTES = 65536;
+  const SEARCH_CHUNK_DOCS = 50;
+
   // Build (once) the in-browser full-text index. Pulls full bodies from
-  // /api/search and joins them onto the doc records already in memory.
+  // /api/search and joins them onto the doc records already in memory. The
+  // addAll pass is chunked across tasks so indexing a few thousand docs never
+  // holds the main thread; it bails out if a reindex invalidates it midway.
   function ensureSearchIndex() {
     if (state.search) return Promise.resolve(state.search);
     if (state.searchLoading) return state.searchLoading;
-    state.searchLoading = (async () => {
+    if (state.searchTimer) { clearTimeout(state.searchTimer); state.searchTimer = null; }
+    const gen = state.searchGen;
+    const build = (async () => {
       const texts = new Map();
       try {
         const r = await fetch('/api/search', { cache: 'no-store' });
@@ -2880,18 +2924,33 @@
           for (const [p, b] of Object.entries(data.texts || {})) texts.set(p, b);
         }
       } catch { /* fall back to preview bodies below */ }
+      if (gen !== state.searchGen) return null;   // superseded during the fetch
+      const docs = state.docs;
       const ms = new MiniSearch(SEARCH_CONFIG);
-      ms.addAll(state.docs.map(d => ({
-        path: d.path,
-        title: d.title || '',
-        name: d.name || '',
-        body: texts.get(d.path) || d.body || '',
-      })));
+      let i = 0;
+      while (i < docs.length) {
+        const batch = [];
+        let bytes = 0;
+        while (i < docs.length && batch.length < SEARCH_CHUNK_DOCS) {
+          const d = docs[i++];
+          const body = texts.get(d.path) || d.body || '';
+          batch.push({ path: d.path, title: d.title || '', name: d.name || '', body });
+          bytes += body.length;
+          if (bytes >= SEARCH_CHUNK_BYTES) break;
+        }
+        ms.addAll(batch);
+        await yieldToUi();
+        if (gen !== state.searchGen) return null; // a reindex landed; throw it away
+      }
       state.searchTexts = texts;
       state.search = ms;
       return ms;
     })();
-    return state.searchLoading;
+    state.searchLoading = build;
+    // A failed build must not be cached, or every later call replays the
+    // rejection and search stays stuck on preview bodies forever.
+    build.catch(() => { if (state.searchLoading === build) state.searchLoading = null; });
+    return build;
   }
 
   const runSearch = debounce((q) => {
@@ -4174,8 +4233,7 @@
         status.textContent = 'Saved ✓';
         status.className = 'editor-status ok';
         // Update mtime/size in the in-memory index so the tooltip stays accurate.
-        const idx = state.docs.find(d => d.path === doc.path);
-        if (idx) { idx.size = data.size; idx.mtime = data.mtime; }
+        noteSavedDoc(doc, data);
         setTimeout(() => { if (status.textContent === 'Saved ✓') status.textContent = ''; }, 1500);
       } catch (err) {
         status.textContent = 'Error: ' + err.message;
@@ -4267,6 +4325,20 @@
         }
       }
     });
+  }
+
+  // Record what we just wrote on both the in-memory index entry and the doc
+  // object the editor is holding (they are usually the same object, but a doc
+  // captured before a reindex is a stale copy). The live-reload handler
+  // compares the freshly indexed mtime against the editor's doc to tell our
+  // own save apart from a foreign change — if that comparison misses, the
+  // save raises a bogus "changed on disk" banner.
+  function noteSavedDoc(doc, data) {
+    if (!doc || !data || data.mtime === undefined) return;
+    const idx = state.docs.find(d => d.path === doc.path);
+    if (idx) { idx.size = data.size; idx.mtime = data.mtime; }
+    doc.size = data.size;
+    doc.mtime = data.mtime;
   }
 
   function isCodeEditorDirty() {
@@ -4386,8 +4458,7 @@
         state.codeEditorOriginal = body;
         status.textContent = 'Saved ✓';
         status.className = 'editor-status ok';
-        const idx = state.docs.find(d => d.path === doc.path);
-        if (idx) { idx.size = data.size; idx.mtime = data.mtime; }
+        noteSavedDoc(doc, data);
         setTimeout(() => { if (status.textContent === 'Saved ✓') status.textContent = ''; }, 1500);
       } catch (err) {
         status.textContent = 'Error: ' + err.message;
@@ -6088,7 +6159,7 @@
     // Capture pre-reload state so we can compare and restore scroll.
     const prevDoc = state.currentDoc;
     const prevFolder = state.currentFolder;
-    const editingDoc = state.editor && state.editorDoc;
+    const editingDoc = liveEditorDoc();
     const viewer = $('#viewer');
     const scrollTop = viewer ? viewer.scrollTop : 0;
 
@@ -6109,21 +6180,27 @@
       }
     }
 
-    // --- editor is open: never blow away unsaved work ---
+    // --- an editor is open: never tear it down ---
+    // Any editor kind counts — markdown, plain text/code, spreadsheet, docx.
+    // A reindex fires for every write in the workspace, and on Google Drive /
+    // network mounts also for writes the sync daemon makes on its own, so
+    // falling through to the read-only re-render below would drop the user out
+    // of edit mode (and lose unsaved work) seconds after they started typing.
     if (editingDoc) {
       const fresh = state.docsByPath.get(editingDoc.path);
-      const stillExists = !!fresh;
+      if (!fresh) {
+        showEditorStaleBanner({ deleted: true });
+        return;
+      }
       // The watcher fires for *every* write, including our own save. To avoid
       // flagging the user's own save as a foreign change, compare the freshly
       // indexed mtime against editingDoc.mtime (which doSave bumped to the
-      // mtime the server returned). Equal → it was our write; skip the banner.
-      const wasTouched = stillExists
-        && changedPaths.has(editingDoc.path)
-        && fresh.mtime !== editingDoc.mtime;
-      if (!stillExists) {
-        showEditorStaleBanner({ deleted: true });
-      } else if (wasTouched) {
-        showEditorStaleBanner({ deleted: false });
+      // mtime the server returned). Equal → it was our write; ignore it.
+      if (changedPaths.has(editingDoc.path) && fresh.mtime !== editingDoc.mtime) {
+        // Unsaved work → ask. Nothing to lose → re-mount the same editor on the
+        // fresh content, so the view stays current and edit mode survives.
+        if (anyEditorDirty()) showEditorStaleBanner({ deleted: false });
+        else await remountEditor(fresh);
       }
       return;
     }
@@ -6160,8 +6237,11 @@
   }
 
   function showEditorStaleBanner(opts) {
-    // Replace any existing banner before adding a new one.
-    const wrap = document.querySelector('.doc-edit');
+    // Replace any existing banner before adding a new one. Scope the lookup to
+    // the pane the editor lives in — in split view the companion pane has a
+    // wrapper of its own.
+    const host = (state.editorPane ? paneHostEl(state.editorPane) : $('#viewer'));
+    const wrap = host && host.querySelector('.doc-edit, .sheet-frame-wrap, .docx-frame-wrap');
     if (!wrap) return;
     const existing = wrap.querySelector('.doc-edit-stale');
     if (existing) existing.remove();
@@ -6178,13 +6258,11 @@
     if (!opts.deleted) {
       const reloadBtn = el('button', { class: 'doc-edit-stale-reload' }, 'Reload from disk');
       reloadBtn.addEventListener('click', async () => {
-        if (!(await uiConfirm('Discard your unsaved edits and reload from disk?', { title: 'Discard edits', kind: 'danger' }))) return;
-        const doc = state.editorDoc;
+        const doc = liveEditorDoc();
         if (!doc) return;
-        destroyEditor();
-        const fresh = state.docsByPath.get(doc.path) || doc;
-        // Re-open the editor on the fresh content.
-        startEditing(fresh);
+        if (anyEditorDirty() &&
+            !(await uiConfirm('Discard your unsaved edits and reload from disk?', { title: 'Discard edits', kind: 'danger' }))) return;
+        await remountEditor(state.docsByPath.get(doc.path) || doc);
       });
       actions.appendChild(reloadBtn);
     }
@@ -6612,6 +6690,35 @@
   function paneHostEl(pane) { return pane === 'right' ? $('#split-pane-body') : $('#viewer'); }
   function activeHostEl() { return state.split.on ? paneHostEl(state.split.active) : $('#viewer'); }
   function paneDoc(pane) { const p = state.split[pane + 'Path']; return p ? (state.docsByPath.get(p) || null) : null; }
+
+  // The doc the live editor is holding, whichever kind is mounted (only one is
+  // at a time), or null when nothing is being edited.
+  function liveEditorDoc() {
+    if (state.editor)      return state.editorDoc;
+    if (state.codeEditor)  return state.codeEditorDoc;
+    if (_activeUniver)     return _sheetDoc;
+    if (_activeSuperdoc)   return _docxDoc;
+    return null;
+  }
+
+  // Re-mount the live editor on the file's current content, staying in edit
+  // mode. Used when the file changed on disk and there is nothing unsaved to
+  // lose, so the user keeps editing instead of being bounced to read-only.
+  async function remountEditor(doc) {
+    if (!doc) return;
+    const pane = state.editorPane;
+    const host = pane ? paneHostEl(pane) : $('#viewer');
+    if (!host) return;
+    const kind = docKind(doc);
+    disposeLiveEditor();
+    host.innerHTML = '';
+    const bust = '_ts=' + Date.now();
+    if (kind === 'sheet') await renderSpreadsheet(doc, host, bust);
+    else if (kind === 'docx') await renderDocx(doc, host, bust);
+    else if (kind === 'text' || kind === 'html') await startEditingText(doc, host);
+    else await startEditing(doc, host);
+    if (pane) { state.editorPane = pane; applySplitLayout(); syncPaneOverlays(); }
+  }
 
   function anyEditorDirty() {
     return (state.editor && isEditorDirty()) || isCodeEditorDirty() || isSheetDirty() || isDocxDirty();
