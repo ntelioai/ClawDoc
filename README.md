@@ -177,6 +177,7 @@ Environment overrides:
 - `CLAWDOC_PORT=7879` — pin the embedded server's port (default: random free port)
 - `CLAWDOC_DATA_DIR=/some/dir` — override where `settings.json` / `index.json` / `clawdoc.log` live
 - `CLAWDOC_GITHUB_CLIENT_ID=<oauth-app-id>` — enable GitHub OAuth Device Flow; without it the UI falls back to a personal-access-token paste
+- `CLAWDOC_ALLOWED_HOSTS=clawdoc,docs.lan` — extra hostnames the browser may use in its `Host` header. The terminal and Claude agent run over a WebSocket that only accepts trusted hostnames, so a name that isn't loopback, this machine's hostname, or mapped to `127.0.0.1` in your hosts file has to be listed here — otherwise the UI loads but Claude never answers (the server logs `refused /agent from host "…"`). `*` allows any host; see the note under Privacy & security before using it.
 
 ---
 
@@ -185,6 +186,7 @@ Environment overrides:
 - **All processing is local.** ClawDoc reads files from disk and serves them to its own embedded browser over `127.0.0.1`. Nothing is uploaded and there is no telemetry.
 - **The Claude agent connects to wherever your `claude` CLI (or configured model provider) is set to connect.** ClawDoc itself doesn't touch the Anthropic API.
 - **Secret storage**: the GitHub OAuth token and any model-provider API key are stored in `settings.json` with file mode `0600`. Treat that file as you would your shell history.
+- **The agent WebSocket is hostname-gated.** The server binds to loopback only, and `/terminal` + `/agent` additionally require the request's `Host` to be a loopback literal, this machine's hostname, or a name your hosts file maps to `127.0.0.1`. That is what keeps a web page you visit from pointing its own domain at `127.0.0.1` and opening a Claude session on your machine. `CLAWDOC_ALLOWED_HOSTS=*` removes that protection — only use it behind a proxy you control.
 
 ---
 

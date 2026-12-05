@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const url = require('url');
+const os = require('os');
 const { WebSocketServer } = require('ws');
 const pty = require('node-pty');
 const chokidar = require('chokidar');
@@ -1771,6 +1772,65 @@ function pickTerminalCwd(query) {
   return ROOTS[0].path;
 }
 
+// Hosts the browser may use in its Host header. The server binds to loopback,
+// so every connection already comes from this machine; this check is what stops
+// DNS rebinding (a remote page pointing its own domain at 127.0.0.1 and then
+// opening /agent, which would hand it a Claude session). Loopback literals and
+// this machine's own hostname are allowed; anything else — an /etc/hosts alias
+// like http://clawdoc:7878, a .local name, a reverse proxy — must be listed in
+// CLAWDOC_ALLOWED_HOSTS (comma-separated, or "*" to allow any host).
+// Names the hosts file maps to loopback (e.g. `127.0.0.1  clawdoc`). Trusted
+// because only someone with local root can add them — unlike DNS, where an
+// attacker controls what their own domain resolves to.
+function loopbackHostsFileNames() {
+  const file = process.platform === 'win32'
+    ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts')
+    : '/etc/hosts';
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch { return []; }
+  const names = [];
+  for (const line of text.split(/\r?\n/)) {
+    const [addr, ...rest] = line.replace(/#.*$/, '').trim().split(/\s+/);
+    if (!isLoopbackAddress(addr)) continue;
+    for (const n of rest) if (n) names.push(n.toLowerCase());
+  }
+  return names;
+}
+
+const ALLOWED_HOSTS = (() => {
+  const set = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+  const hn = os.hostname();
+  if (hn) {
+    set.add(hn.toLowerCase());
+    set.add(hn.toLowerCase().replace(/\..*$/, ''));
+  }
+  for (const h of loopbackHostsFileNames()) set.add(h);
+  for (const h of (process.env.CLAWDOC_ALLOWED_HOSTS || '').split(',')) {
+    const t = h.trim().toLowerCase();
+    if (t) set.add(t);
+  }
+  return set;
+})();
+const ALLOW_ANY_HOST = ALLOWED_HOSTS.has('*');
+
+function isLoopbackAddress(addr) {
+  if (!addr) return false;
+  const a = addr.replace(/^::ffff:/, '');
+  return a === '::1' || a === '127.0.0.1' || a.startsWith('127.');
+}
+
+// Accepts the request's Host header (port stripped, so any port is fine).
+function isAllowedHost(req) {
+  const host = req.headers.host || '';
+  // Strip the port, keeping bracketed IPv6 literals intact.
+  const name = host.startsWith('[')
+    ? host.slice(0, host.indexOf(']') + 1).toLowerCase()
+    : host.split(':')[0].toLowerCase();
+  if (!name) return false;
+  if (ALLOW_ANY_HOST) return true;
+  return ALLOWED_HOSTS.has(name);
+}
+
 const wss = new WebSocketServer({ noServer: true });
 
 server.on('upgrade', (req, socket, head) => {
@@ -1788,9 +1848,13 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy();
     return;
   }
-  // Loopback-only — same origin check as everything else on this server.
-  const host = req.headers.host || '';
-  if (!host.startsWith('127.0.0.1') && !host.startsWith('localhost')) {
+  // Loopback-only, and only for hostnames we trust — see ALLOWED_HOSTS. A
+  // silent destroy here used to look like "Claude just doesn't respond", so
+  // say why on the server log and in the 403 the browser can surface.
+  if (!isLoopbackAddress(req.socket && req.socket.remoteAddress) || !isAllowedHost(req)) {
+    console.log(`clawdoc: refused ${pathname} from host "${req.headers.host || '?'}"`
+      + ` — add it to CLAWDOC_ALLOWED_HOSTS to allow it`);
+    socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return;
   }
