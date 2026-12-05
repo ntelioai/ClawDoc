@@ -4,7 +4,8 @@
 // notes .md (frontmatter + empty analysis sections + timestamped transcript).
 // The agent driving the youtube-notes skill fills in the analysis sections.
 //
-//   node yt_notes.mjs <url|id> [--out DIR] [--lang CODE] [--cookies-from-browser NAME] [--force]
+//   node yt_notes.mjs <url|id> [--out DIR] [--lang CODE] [--cookies-from-browser NAME]
+//                     [--comments N] [--no-comments] [--force]
 //   node yt_notes.mjs --set-default-out DIR
 //   node yt_notes.mjs --config
 //
@@ -29,6 +30,10 @@ const CONFIG_PATH = process.env.YT_NOTES_CONFIG
 // Transcript paragraphs are cut at the first caption boundary after this many
 // seconds. A minute reads as a paragraph and still gives a useful deep link.
 const PARAGRAPH_SEC = 60;
+
+// Top comments are kept as a cross-check on the video's claims. Enough to see
+// the consensus and the corrections, few enough to fetch in a few seconds.
+const DEFAULT_COMMENTS = 20;
 
 class CliError extends Error {
   constructor(msg, code = 1, extra = {}) { super(msg); this.code = code; this.extra = extra; }
@@ -181,7 +186,53 @@ export function fileNameFor(info) {
   return `${parts.join('-')}.md`;
 }
 
-export function buildMarkdown(info, track, paras) {
+// Markdown-safe line for a quoted block: neutralise characters that would turn
+// the text into a heading, list, HTML or a closed quote, and keep URLs bare so
+// they still autolink.
+function quoteLine(line) {
+  return line
+    .replace(/</g, '&lt;')
+    .replace(/^(\s*)([#>+\-*]|\d+[.)])(\s)/, '$1\\$2$3');
+}
+
+// Each line becomes its own quoted line, with a hard break, so the author's
+// line layout (link lists, timestamps) survives rendering.
+export function quoteBlock(text, indent = '') {
+  const lines = String(text || '').replace(/\r\n?/g, '\n').trim().split('\n');
+  return lines.map((l) => (l.trim() ? `${indent}> ${quoteLine(l.trimEnd())}  ` : `${indent}>`)).join('\n');
+}
+
+function compactCount(n) {
+  if (n == null) return null;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1).replace(/\.0$/, '')}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1).replace(/\.0$/, '')}K`;
+  return String(n);
+}
+
+// Top-level comments only, pinned first, then by likes. Replies are dropped:
+// the point is a broad read of the audience, not one thread.
+export function topComments(info, limit = DEFAULT_COMMENTS) {
+  return (info.comments || [])
+    .filter((c) => (c.parent ?? 'root') === 'root' && String(c.text || '').trim())
+    .sort((a, b) => (b.is_pinned ? 1 : 0) - (a.is_pinned ? 1 : 0) || (b.like_count ?? 0) - (a.like_count ?? 0))
+    .slice(0, limit);
+}
+
+function renderComments(comments, note) {
+  if (note) return `_${note}_`;
+  if (!comments.length) return '_No comments._';
+  return comments.map((c, i) => {
+    const meta = [
+      `**${(c.author || 'unknown').replace(/[*_`]/g, '')}**`,
+      c.like_count != null ? `${compactCount(c.like_count)} likes` : null,
+      c.is_pinned ? 'pinned' : null,
+      c.author_is_uploader ? 'creator' : null,
+    ].filter(Boolean).join(' · ');
+    return `${i + 1}. ${meta}\n${quoteBlock(c.text, '   ')}`;
+  }).join('\n\n');
+}
+
+export function buildMarkdown(info, track, paras, { comments = [], commentsNote = null } = {}) {
   const id = info.id;
   const q = (v) => JSON.stringify(v ?? ''); // JSON strings are valid YAML double-quoted scalars
   const front = [
@@ -225,9 +276,25 @@ export function buildMarkdown(info, track, paras) {
 
 <!-- yt-notes:glossary -->
 
+## Links & resources
+
+<!-- yt-notes:links -->
+
+## What commenters say
+
+<!-- yt-notes:comments-review -->
+
 ## Q&A
 
 <!-- Add questions here, then ask Claude to answer them from the transcript. -->
+
+## Description
+
+${info.description && info.description.trim() ? quoteBlock(info.description) : '_No description._'}
+
+## Top comments
+
+${renderComments(comments, commentsNote)}
 
 ## Transcript
 
@@ -291,6 +358,26 @@ async function fetchJson3(videoId, track, cookieArgs) {
   }
 }
 
+// Comments come from a second, separate call so a failure (comments disabled,
+// throttling, a slow extractor) never costs the user their transcript.
+async function fetchComments(videoId, cookieArgs, limit) {
+  const r = await ytdlp([
+    ...cookieArgs, '--skip-download', '--write-comments', '--dump-single-json',
+    '--extractor-args', `youtube:comment_sort=top;max_comments=${limit * 2},${limit * 2},0,0`,
+    `https://www.youtube.com/watch?v=${videoId}`,
+  ]);
+  if (!r.ok || !r.stdout.trim()) {
+    return { comments: [], note: `Comments could not be fetched: ${lastLines(r.stderr, 2) || 'unknown error'}` };
+  }
+  try {
+    const info = JSON.parse(r.stdout);
+    if (info.comments == null) return { comments: [], note: 'Comments are turned off for this video.' };
+    return { comments: topComments(info, limit), note: null };
+  } catch {
+    return { comments: [], note: 'Comments could not be parsed.' };
+  }
+}
+
 // ---------- main ----------
 
 function parseArgs(argv) {
@@ -298,8 +385,9 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--force') opts.force = true;
+    else if (a === '--no-comments') opts.comments = '0';
     else if (a === '--config') opts.showConfig = true;
-    else if (['--out', '--lang', '--cookies-from-browser', '--set-default-out'].includes(a)) {
+    else if (['--out', '--lang', '--cookies-from-browser', '--set-default-out', '--comments'].includes(a)) {
       if (argv[i + 1] == null) throw new CliError(`${a} needs a value`);
       opts[a.slice(2).replace(/-(\w)/g, (_, c) => c.toUpperCase())] = argv[++i];
     } else if (a.startsWith('--')) throw new CliError(`Unknown option ${a}`);
@@ -320,7 +408,9 @@ async function main(argv) {
   if (opts.showConfig) return { status: 'config', config: CONFIG_PATH, ...cfg };
 
   const input = opts._[0];
-  if (!input) throw new CliError('Usage: yt_notes.mjs <url|id> [--out DIR] [--lang CODE] [--cookies-from-browser NAME] [--force]');
+  if (!input) throw new CliError('Usage: yt_notes.mjs <url|id> [--out DIR] [--lang CODE] [--cookies-from-browser NAME] [--comments N] [--no-comments] [--force]');
+  const commentLimit = opts.comments != null ? Number(opts.comments) : DEFAULT_COMMENTS;
+  if (!Number.isInteger(commentLimit) || commentLimit < 0) throw new CliError(`--comments needs a whole number, got ${opts.comments}`);
   const videoId = parseVideoId(input);
   if (!videoId) throw new CliError(`Not a YouTube video URL or id: ${input}`);
 
@@ -348,7 +438,10 @@ async function main(argv) {
     throw new CliError(`Captions for ${videoId} (${track.key}) were empty.`, 3, { status: 'no_captions', videoId, title: info.title });
   }
   const paras = paragraphs(segments);
-  const md = buildMarkdown(info, track, paras);
+  const { comments, note: commentsNote } = commentLimit > 0
+    ? await fetchComments(videoId, cookieArgs, commentLimit)
+    : { comments: [], note: 'Comments were not fetched (--no-comments).' };
+  const md = buildMarkdown(info, track, paras, { comments, commentsNote });
 
   fs.mkdirSync(outDir, { recursive: true });
   fs.writeFileSync(target, md);
@@ -363,6 +456,9 @@ async function main(argv) {
     captions: track.kind === 'auto' ? 'auto-generated' : 'manual',
     paragraphs: paras.length,
     transcriptChars: paras.reduce((n, p) => n + p.text.length, 0),
+    descriptionChars: (info.description || '').trim().length,
+    comments: comments.length,
+    ...(commentsNote ? { commentsNote } : {}),
   };
 }
 

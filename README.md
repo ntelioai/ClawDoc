@@ -109,7 +109,8 @@ reinstall step on any machine. An existing directory at the target is moved to
   repo, and no pipeline data ever lives here.
 - **`youtube-notes`** — turns a YouTube link into one Markdown notes file in the folder
   you choose: timestamped transcript (every paragraph deep-links to its second), TL;DR,
-  key points, explanation, glossary, and a Q&A section that later questions about the
+  key points, explanation, glossary, links from the description, a read of what the top
+  commenters corroborate or dispute, the verbatim description and top 20 comments, and a Q&A section that later questions about the
   video are appended to. Ask from the Claude panel (`/youtube-notes <url>` or just paste
   the link). Needs [`yt-dlp`](https://github.com/yt-dlp/yt-dlp); the default folder and
   optional browser cookies live in `~/.config/youtube-notes/config.json`.
