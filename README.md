@@ -107,6 +107,12 @@ reinstall step on any machine. An existing directory at the target is moved to
   app reads the same DB. Per-machine paths and owner come from `~/.config/crm/config.json`
   or `CRM_*` env vars (`crm.py doctor` prints what resolved) — nothing to edit in the
   repo, and no pipeline data ever lives here.
+- **`youtube-notes`** — turns a YouTube link into one Markdown notes file in the folder
+  you choose: timestamped transcript (every paragraph deep-links to its second), TL;DR,
+  key points, explanation, glossary, and a Q&A section that later questions about the
+  video are appended to. Ask from the Claude panel (`/youtube-notes <url>` or just paste
+  the link). Needs [`yt-dlp`](https://github.com/yt-dlp/yt-dlp); the default folder and
+  optional browser cookies live in `~/.config/youtube-notes/config.json`.
 
 ### Git & history
 
