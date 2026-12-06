@@ -2648,7 +2648,10 @@
       const iframe = el('iframe', {
         class: 'html-frame',
         src: rawUrl,
-        sandbox: 'allow-same-origin allow-scripts allow-popups allow-forms allow-modals allow-downloads',
+        // allow-popups-to-escape-sandbox: links opened in a new tab must not
+        // inherit this sandbox, or sites like YouTube refuse to load
+        // (ERR_BLOCKED_BY_RESPONSE).
+        sandbox: 'allow-same-origin allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals allow-downloads',
       });
       iframe.addEventListener('load', () => hookIframeLinks(iframe, doc));
       wrap.appendChild(iframe);
@@ -7087,7 +7090,10 @@
       const iframe = el('iframe', {
         class: 'preview-iframe',
         src,
-        sandbox: 'allow-same-origin allow-scripts allow-popups allow-forms allow-modals allow-downloads',
+        // allow-popups-to-escape-sandbox: links opened in a new tab must not
+        // inherit this sandbox, or sites like YouTube refuse to load
+        // (ERR_BLOCKED_BY_RESPONSE).
+        sandbox: 'allow-same-origin allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals allow-downloads',
       });
       body.innerHTML = '';
       body.appendChild(iframe);
