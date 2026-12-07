@@ -708,6 +708,42 @@
     }
   }
 
+  // Write text to the OS clipboard. navigator.clipboard only exists in a secure
+  // context (127.0.0.1/localhost/https), so opening ClawDoc through a hostname
+  // alias like http://clawdoc:7878 left "Copy path" throwing silently. Fall back
+  // to the legacy execCommand route, which works on plain http while the click
+  // that triggered it is still the active user gesture, and say what happened.
+  async function copyTextToClipboard(text, label = 'path') {
+    const legacy = () => {
+      const prev = document.activeElement;
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none';
+      document.body.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch { ok = false; }
+      ta.remove();
+      if (prev && typeof prev.focus === 'function') prev.focus();
+      return ok;
+    };
+    // Synchronous first when the async API is missing, so the gesture is intact.
+    let ok = false;
+    if (navigator.clipboard && window.isSecureContext) {
+      try { await navigator.clipboard.writeText(text); ok = true; }
+      catch { ok = legacy(); }
+    } else {
+      ok = legacy();
+    }
+    if (ok) setStatus(`copied ${label}: ${text}`, 'ok');
+    else {
+      setStatus(`couldn't copy ${label} — ${text}`, 'error');
+      console.warn('ClawDoc: clipboard write failed for', text);
+    }
+    return ok;
+  }
+
   function setStatus(msg, kind) {
     const s = $('#status');
     s.textContent = msg || '';
@@ -1585,8 +1621,7 @@
       const copy = el('button', { class: 'crumb-secondary', title: 'Copy absolute filesystem path' }, 'Copy path');
       copy.addEventListener('click', () => {
         const p = absolutePathOf(state.currentDoc.path) || state.currentDoc.path;
-        navigator.clipboard.writeText(p);
-        copy.textContent = 'Copied';
+        copyTextToClipboard(p).then((ok) => { copy.textContent = ok ? 'Copied' : 'Copy failed'; });
         setTimeout(() => copy.textContent = 'Copy path', 1200);
       });
       actions.appendChild(copy);
@@ -7741,7 +7776,7 @@
     items.push(
       '-',
       { label: 'Reveal in Finder', onClick: () => { fetch('/api/open?path=' + encodeURIComponent(doc.path)).catch(() => {}); } },
-      { label: 'Copy path', onClick: () => navigator.clipboard.writeText(absolutePathOf(doc.path) || doc.path) },
+      { label: 'Copy path', onClick: () => copyTextToClipboard(absolutePathOf(doc.path) || doc.path) },
     );
     if (!multi) {
       items.push(
@@ -7786,7 +7821,7 @@
       { label: 'Expand subtree', onClick: () => paneId ? mcExpandSubtree(paneId, node.path) : expandSubtree(node.path) },
       { label: 'Collapse subtree', onClick: () => paneId ? mcCollapseSubtree(paneId, node.path) : collapseSubtree(node.path) },
       { label: 'Reveal in Finder', onClick: () => { fetch('/api/open?path=' + encodeURIComponent(node.path)).catch(() => {}); } },
-      { label: 'Copy path', onClick: () => navigator.clipboard.writeText(absolutePathOf(node.path) || node.path) },
+      { label: 'Copy path', onClick: () => copyTextToClipboard(absolutePathOf(node.path) || node.path) },
     ];
     // Copy folder — but never the workspace root pseudo-folder.
     if (!isWorkspaceRoot) {
